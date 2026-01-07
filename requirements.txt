@@ -1,0 +1,20 @@
+# Core dependencies
+yt-dlp>=2024.0.0
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+pyyaml>=6.0.0
+
+# LLM Providers
+anthropic>=0.40.0
+openai>=1.50.0
+google-genai>=1.0.0  # New GA SDK (replaces deprecated google-generativeai)
+
+# Notion
+notion-client>=2.2.0
+
+# GUI
+streamlit>=1.40.0
+
+# Optional: Web search APIs for OpenAI
+# tavily-python>=0.3.0  # Uncomment if using Tavily
+# google-search-results>=2.4.2  # Uncomment if using Serper

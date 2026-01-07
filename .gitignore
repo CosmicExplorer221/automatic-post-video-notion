@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+*.egg-info/
+dist/
+build/
+
+# API Keys and Secrets
+.env
+*.env
+config.yaml
+*_api_key.txt
+
+# Downloads and Generated Content
+downloads/
+media/
+*.mp4
+*.webm
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.webp
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log
+
+# Notion cache
+.notion_cache/
+
+# Temporary files
+*.tmp
+*.temp
