@@ -131,7 +131,8 @@ class BaseLLMProvider(ABC):
 
         Returns:
             Dict with keys:
-                - 'title': Generated post title (str)
+                - 'titles': List of 5 title variations (list[str])
+                - 'title': First title variation (str) - for backwards compatibility
                 - 'body': Generated post content (str)
 
         Raises:

@@ -32,6 +32,13 @@ class OpenAIProvider(BaseLLMProvider):
     DEFAULT_MODEL = "gpt-4o"
     VISION_MODEL = "gpt-4o"
 
+    # Pricing (per 1M tokens, as of January 2026)
+    PRICING = {
+        "gpt-4o-mini": {"input": 0.15, "output": 0.60},
+        "gpt-4o": {"input": 2.50, "output": 10.00},
+        "gpt-4-turbo": {"input": 10.00, "output": 30.00},
+    }
+
     def __init__(
         self,
         api_key: str,
@@ -56,6 +63,26 @@ class OpenAIProvider(BaseLLMProvider):
         # Validate search provider
         if self.search_provider not in ['tavily', 'serper']:
             raise ValueError(f"Unsupported search provider: {search_provider}")
+
+    def _calculate_cost(self, input_tokens: int, output_tokens: int, model: str = None) -> float:
+        """
+        Calculate cost for API call based on token usage.
+
+        Args:
+            input_tokens: Number of input tokens
+            output_tokens: Number of output tokens
+            model: Model name (defaults to self.model_name)
+
+        Returns:
+            Cost in USD
+        """
+        model = model or self.model_name
+        pricing = self.PRICING.get(model, {"input": 2.50, "output": 10.00})  # Default to GPT-4o pricing
+
+        input_cost = (input_tokens / 1_000_000) * pricing["input"]
+        output_cost = (output_tokens / 1_000_000) * pricing["output"]
+
+        return input_cost + output_cost
 
     def research_topic(self, topic: str) -> str:
         """
@@ -82,7 +109,7 @@ class OpenAIProvider(BaseLLMProvider):
                 )
 
             # Perform web search
-            search_results = self._web_search(topic)
+            search_results, source_urls = self._web_search(topic)
 
             if not search_results:
                 raise WebSearchError("No search results found")
@@ -123,8 +150,23 @@ Focus on factual, current information that would be valuable for creating conten
             if not research_text or not research_text.strip():
                 raise WebSearchError("No research summary generated")
 
+            # Calculate cost
+            input_tokens = response.usage.prompt_tokens
+            output_tokens = response.usage.completion_tokens
+            cost = self._calculate_cost(input_tokens, output_tokens)
+
             print(f"[OpenAI] Research completed: {len(research_text)} characters")
-            return research_text.strip()
+            if source_urls:
+                print(f"[OpenAI] Found {len(source_urls)} source URLs")
+            print(f"[OpenAI] Tokens: {input_tokens} in / {output_tokens} out | Cost: ${cost:.4f}")
+
+            return research_text.strip(), {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+                "cost": cost,
+                "model": self.model_name
+            }, source_urls
 
         except WebSearchError:
             raise
@@ -133,7 +175,7 @@ Focus on factual, current information that would be valuable for creating conten
             print(f"[OpenAI] Error: {error_msg}")
             raise WebSearchError(error_msg) from e
 
-    def _web_search(self, query: str) -> str:
+    def _web_search(self, query: str) -> tuple[str, list[str]]:
         """
         Perform web search using configured provider.
 
@@ -141,7 +183,7 @@ Focus on factual, current information that would be valuable for creating conten
             query: Search query
 
         Returns:
-            Formatted search results
+            Tuple of (formatted search results, list of source URLs)
 
         Raises:
             WebSearchError: If search fails
@@ -157,7 +199,7 @@ Focus on factual, current information that would be valuable for creating conten
         except Exception as e:
             raise WebSearchError(f"Web search failed: {str(e)}") from e
 
-    def _tavily_search(self, query: str) -> str:
+    def _tavily_search(self, query: str) -> tuple[str, list[str]]:
         """Search using Tavily API"""
         try:
             url = "https://api.tavily.com/search"
@@ -172,20 +214,26 @@ Focus on factual, current information that would be valuable for creating conten
             response.raise_for_status()
             data = response.json()
 
-            # Format results
+            # Format results and extract URLs
             results = []
+            source_urls = []
             for result in data.get('results', []):
+                url_value = result.get('url', 'N/A')
                 results.append(f"Title: {result.get('title', 'N/A')}")
-                results.append(f"URL: {result.get('url', 'N/A')}")
+                results.append(f"URL: {url_value}")
                 results.append(f"Content: {result.get('content', 'N/A')}")
                 results.append("-" * 80)
 
-            return '\n'.join(results) if results else "No results found"
+                if url_value != 'N/A':
+                    source_urls.append(url_value)
+
+            formatted_results = '\n'.join(results) if results else "No results found"
+            return formatted_results, source_urls
 
         except Exception as e:
             raise WebSearchError(f"Tavily search failed: {str(e)}") from e
 
-    def _serper_search(self, query: str) -> str:
+    def _serper_search(self, query: str) -> tuple[str, list[str]]:
         """Search using Serper API"""
         try:
             url = "https://google.serper.dev/search"
@@ -202,15 +250,21 @@ Focus on factual, current information that would be valuable for creating conten
             response.raise_for_status()
             data = response.json()
 
-            # Format results
+            # Format results and extract URLs
             results = []
+            source_urls = []
             for result in data.get('organic', []):
+                url_value = result.get('link', 'N/A')
                 results.append(f"Title: {result.get('title', 'N/A')}")
-                results.append(f"URL: {result.get('link', 'N/A')}")
+                results.append(f"URL: {url_value}")
                 results.append(f"Snippet: {result.get('snippet', 'N/A')}")
                 results.append("-" * 80)
 
-            return '\n'.join(results) if results else "No results found"
+                if url_value != 'N/A':
+                    source_urls.append(url_value)
+
+            formatted_results = '\n'.join(results) if results else "No results found"
+            return formatted_results, source_urls
 
         except Exception as e:
             raise WebSearchError(f"Serper search failed: {str(e)}") from e
@@ -392,13 +446,25 @@ REDDIT COMMENTS (Use for context and angles only):
 - Tone: {tone}
 - Target word count: {target_length} words (RESPECT the range in style guide if specified)
 - Content: Base on web research findings, use comments for interesting angles
-- Title: Create attention-grabbing title matching the style guide
+- Titles: Create 5 DIFFERENT attention-grabbing title variations, each with a different angle or approach
 
 REMEMBER: The WRITING STYLE GUIDE above is your PRIMARY instruction. The content sources are just material to write ABOUT - but HOW you write must match the style guide EXACTLY.
 
 OUTPUT FORMAT:
-TITLE:
-[Your title here]
+TITLE_1:
+[First title variation]
+
+TITLE_2:
+[Second title variation]
+
+TITLE_3:
+[Third title variation]
+
+TITLE_4:
+[Fourth title variation]
+
+TITLE_5:
+[Fifth title variation]
 
 BODY:
 [Your post body here - MUST follow style guide formatting]
@@ -427,14 +493,28 @@ Generate the post now, following the style guide precisely."""
             if not generated_text or not generated_text.strip():
                 raise PostGenerationError("No content generated by OpenAI")
 
-            # Parse title and body
-            title, body = self._parse_generated_post(generated_text)
+            # Parse titles and body
+            titles, body = self._parse_generated_post(generated_text)
 
-            print(f"[OpenAI] Post generated - Title: {len(title)} chars, Body: {len(body.split())} words")
+            # Calculate cost
+            input_tokens = response.usage.prompt_tokens
+            output_tokens = response.usage.completion_tokens
+            cost = self._calculate_cost(input_tokens, output_tokens)
+
+            print(f"[OpenAI] Post generated - {len(titles)} titles, Body: {len(body.split())} words")
+            print(f"[OpenAI] Tokens: {input_tokens} in / {output_tokens} out | Cost: ${cost:.4f}")
 
             return {
-                'title': title,
-                'body': body
+                'titles': titles,
+                'title': titles[0] if titles else "",  # First title as default for backwards compatibility
+                'body': body,
+                'usage': {
+                    'input_tokens': input_tokens,
+                    'output_tokens': output_tokens,
+                    'total_tokens': input_tokens + output_tokens,
+                    'cost': cost,
+                    'model': self.model_name
+                }
             }
 
         except PostGenerationError:
@@ -444,67 +524,108 @@ Generate the post now, following the style guide precisely."""
             print(f"[OpenAI] Error: {error_msg}")
             raise PostGenerationError(error_msg) from e
 
-    def _parse_generated_post(self, generated_text: str) -> tuple[str, str]:
+    def _parse_generated_post(self, generated_text: str) -> tuple[list[str], str]:
         """
-        Parse generated text to extract title and body.
+        Parse generated text to extract 5 title variations and body.
 
         Args:
             generated_text: Raw generated text from OpenAI
 
         Returns:
-            Tuple of (title, body)
+            Tuple of (titles_list, body) where titles_list contains 5 titles
 
         Raises:
             PostGenerationError: If parsing fails
         """
         try:
-            # Look for TITLE: and BODY: markers
+            # Look for TITLE_1 through TITLE_5 and BODY: markers
             lines = generated_text.strip().split('\n')
 
-            title = ""
+            titles = []
             body = ""
             current_section = None
+            current_title_num = 0
 
             for line in lines:
                 line_stripped = line.strip()
 
-                if line_stripped.upper().startswith('TITLE:'):
-                    current_section = 'title'
-                    title_text = line_stripped[6:].strip()
-                    if title_text:
-                        title = title_text
+                # Check for TITLE_N: markers (N = 1-5)
+                if line_stripped.upper().startswith('TITLE_'):
+                    try:
+                        title_marker = line_stripped.split(':')[0]
+                        title_num = int(title_marker.split('_')[1])
+                        if 1 <= title_num <= 5:
+                            current_section = f'title_{title_num}'
+                            current_title_num = title_num
+                            # Extract title from same line if present
+                            title_text = ':'.join(line_stripped.split(':')[1:]).strip()
+                            if title_text:
+                                # Ensure we have enough slots
+                                while len(titles) < title_num:
+                                    titles.append("")
+                                titles[title_num - 1] = title_text
+                    except (IndexError, ValueError):
+                        pass
                 elif line_stripped.upper().startswith('BODY:'):
                     current_section = 'body'
+                    # Extract body from same line if present
                     body_text = line_stripped[5:].strip()
                     if body_text:
                         body = body_text
-                elif current_section == 'title' and line_stripped:
-                    title = line_stripped
-                    current_section = None
+                elif current_section and current_section.startswith('title_') and line_stripped:
+                    # Add to current title if not already set
+                    if current_title_num > 0 and len(titles) >= current_title_num:
+                        if not titles[current_title_num - 1]:
+                            titles[current_title_num - 1] = line_stripped
+                    current_section = None  # Only take first line after TITLE_N:
                 elif current_section == 'body':
                     body += line + '\n'
 
             # Clean up
-            title = title.strip()
+            titles = [t.strip() for t in titles]
             body = body.strip()
 
-            # Fallback: if no markers found, try simple split
-            if not title or not body:
-                print("[OpenAI] Warning: Could not parse with markers, trying fallback")
-                parts = generated_text.strip().split('\n\n', 1)
-                if len(parts) == 2:
-                    title = parts[0].strip()
-                    body = parts[1].strip()
-                else:
-                    title = "Generated Post"
-                    body = generated_text.strip()
+            # Fallback: if we don't have 5 titles, try to extract from content
+            if len(titles) < 5 or not all(titles):
+                print("[OpenAI] Warning: Could not parse all 5 titles with markers, trying fallback")
+                # Try to find any title-like content in the first few lines
+                fallback_titles = []
+                for line in lines[:10]:  # Check first 10 lines
+                    line_stripped = line.strip()
+                    if line_stripped and not line_stripped.upper().startswith('TITLE') and not line_stripped.upper().startswith('BODY'):
+                        if len(line_stripped) < 200:  # Titles shouldn't be too long
+                            fallback_titles.append(line_stripped)
+                        if len(fallback_titles) >= 5:
+                            break
 
-            if not title:
-                raise PostGenerationError("Could not extract title from generated content")
+                # Use fallback titles where needed
+                for i in range(5):
+                    if i >= len(titles) or not titles[i]:
+                        if i < len(fallback_titles):
+                            if i >= len(titles):
+                                titles.append(fallback_titles[i])
+                            else:
+                                titles[i] = fallback_titles[i]
+                        else:
+                            # Last resort: generate generic title
+                            if i >= len(titles):
+                                titles.append(f"Generated Post - Variation {i+1}")
+                            else:
+                                titles[i] = f"Generated Post - Variation {i+1}"
+
+            # Ensure we have exactly 5 titles
+            while len(titles) < 5:
+                titles.append(f"Generated Post - Variation {len(titles)+1}")
+            titles = titles[:5]  # Take only first 5
+
             if not body:
                 raise PostGenerationError("Could not extract body from generated content")
 
-            return title, body
+            print(f"[OpenAI] Parsed {len(titles)} titles successfully")
+            for i, title in enumerate(titles, 1):
+                print(f"[OpenAI]   Title {i}: {title[:60]}...")
+
+            return titles, body
 
         except Exception as e:
             raise PostGenerationError(f"Failed to parse generated post: {str(e)}") from e

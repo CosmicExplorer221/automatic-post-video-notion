@@ -36,6 +36,82 @@ class PostGenerator:
         self.llm_provider = llm_provider
         print(f"[PostGenerator] Initialized with {llm_provider.get_provider_name()}")
 
+    def _enhance_topic_with_comments(self, topic: str, comments: str) -> str:
+        """
+        Analyze comments to extract key context and enhance the research query.
+
+        Uses a lightweight LLM call to understand what the comments are discussing
+        and creates a more specific search query.
+
+        Args:
+            topic: Original topic (video title)
+            comments: Reddit comments text
+
+        Returns:
+            Enhanced topic/query for better research
+        """
+        # Take first ~500 words of comments to save tokens
+        comment_sample = ' '.join(comments.split()[:500])
+
+        prompt = f"""Analyze these Reddit comments about "{topic}" and create an enhanced search query.
+
+COMMENTS (sample):
+{comment_sample}
+
+Instructions:
+1. Identify key themes, dates, comparisons, or specific aspects discussed in comments
+2. Extract important context that's NOT in the original title
+3. Create a search query that includes this context (max 15 words)
+4. If comments don't add useful context, return the original topic unchanged
+
+Original topic: {topic}
+Enhanced search query:"""
+
+        try:
+            # Use provider-specific API for lightweight query
+            provider_name = self.llm_provider.get_provider_name()
+
+            if provider_name == "Claude":
+                response = self.llm_provider.client.messages.create(
+                    model=self.llm_provider.model_name,
+                    max_tokens=100,
+                    temperature=0.3,
+                    messages=[{"role": "user", "content": prompt}]
+                )
+                enhanced = response.content[0].text.strip()
+
+            elif provider_name == "OpenAI":
+                response = self.llm_provider.client.chat.completions.create(
+                    model=self.llm_provider.model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=100,
+                    temperature=0.3
+                )
+                enhanced = response.choices[0].message.content.strip()
+
+            else:  # Gemini
+                from google.genai.types import GenerateContentConfig
+                response = self.llm_provider.client.models.generate_content(
+                    model=self.llm_provider.model_name,
+                    contents=prompt,
+                    config=GenerateContentConfig(
+                        temperature=0.3,
+                        max_output_tokens=100,
+                        safety_settings=self.llm_provider.safety_settings,
+                    )
+                )
+                enhanced = response.text.strip()
+
+            # Validate the enhanced query
+            if enhanced and len(enhanced) < 200 and enhanced != topic:
+                return enhanced
+            else:
+                return topic
+
+        except Exception as e:
+            print(f"[PostGenerator] Error enhancing topic: {str(e)}")
+            return topic
+
     def generate(
         self,
         topic: str,
@@ -45,7 +121,8 @@ class PostGenerator:
         target_length: int = 300,
         image_path: Optional[str] = None,
         skip_research: bool = False,
-        custom_research: Optional[str] = None
+        custom_research: Optional[str] = None,
+        enhance_with_comments: bool = True
     ) -> Dict[str, str]:
         """
         Generate a post with the complete workflow.
@@ -59,6 +136,7 @@ class PostGenerator:
             image_path: Optional path to image for analysis (graphs/infographics)
             skip_research: Skip web research step (use only topic)
             custom_research: Provide custom research instead of web search
+            enhance_with_comments: Analyze comments to enhance research query (default: True)
 
         Returns:
             Dict with keys:
@@ -89,14 +167,45 @@ class PostGenerator:
 
             # Step 1: Research the topic (PRIMARY source)
             research = ""
+            research_usage = None
+            source_urls = []
             if custom_research:
                 print("[PostGenerator] Using custom research provided")
                 research = custom_research
             elif not skip_research:
                 print("[PostGenerator] Step 1/3: Researching topic via web search...")
+
+                # Enhance topic with comment context if enabled and comments available
+                enhanced_topic = topic
+                if enhance_with_comments and comments and len(comments.strip()) > 50:
+                    try:
+                        print("[PostGenerator] Analyzing comments to enhance research query...")
+                        enhanced_topic = self._enhance_topic_with_comments(topic, comments)
+                        if enhanced_topic != topic:
+                            print(f"[PostGenerator] Enhanced query: {enhanced_topic}")
+                    except Exception as e:
+                        print(f"[PostGenerator] Comment analysis failed, using original topic: {str(e)}")
+                        enhanced_topic = topic
+                elif not enhance_with_comments and comments:
+                    print("[PostGenerator] Comment enhancement disabled by user")
+
                 try:
-                    research = self.llm_provider.research_topic(topic)
+                    research_result = self.llm_provider.research_topic(enhanced_topic)
+                    # Handle tuple return: (text, usage_dict, source_urls)
+                    if isinstance(research_result, tuple):
+                        if len(research_result) == 3:
+                            research, research_usage, source_urls = research_result
+                        elif len(research_result) == 2:
+                            # Backwards compatibility (old format without URLs)
+                            research, research_usage = research_result
+                        else:
+                            research = research_result[0]
+                    else:
+                        # Backwards compatibility if provider doesn't return usage
+                        research = research_result
                     print(f"[PostGenerator] Research completed: {len(research)} characters")
+                    if source_urls:
+                        print(f"[PostGenerator] Extracted {len(source_urls)} source URLs")
                 except Exception as e:
                     print(f"[PostGenerator] Warning: Research failed: {str(e)}")
                     print("[PostGenerator] Continuing without web research...")
@@ -142,22 +251,59 @@ class PostGenerator:
                     target_length=target_length
                 )
 
-                title = result.get('title', '')
+                titles = result.get('titles', [])
+                title = result.get('title', '')  # First title for backwards compatibility
                 body = result.get('body', '')
+                generation_usage = result.get('usage', None)
 
-                if not title or not body:
-                    raise PostGeneratorError("Generated post is missing title or body")
+                # Clean up markdown formatting from body
+                body = self._remove_markdown_formatting(body)
+
+                if not titles or not body:
+                    raise PostGeneratorError("Generated post is missing titles or body")
+
+                # Calculate total cost
+                total_cost = 0.0
+                total_input_tokens = 0
+                total_output_tokens = 0
+
+                if research_usage:
+                    total_cost += research_usage.get('cost', 0)
+                    total_input_tokens += research_usage.get('input_tokens', 0)
+                    total_output_tokens += research_usage.get('output_tokens', 0)
+
+                if generation_usage:
+                    total_cost += generation_usage.get('cost', 0)
+                    total_input_tokens += generation_usage.get('input_tokens', 0)
+                    total_output_tokens += generation_usage.get('output_tokens', 0)
 
                 print(f"[PostGenerator] Post generated successfully!")
-                print(f"[PostGenerator] Title: '{title}'")
+                print(f"[PostGenerator] {len(titles)} title variations generated:")
+                for i, t in enumerate(titles, 1):
+                    print(f"[PostGenerator]   {i}. {t}")
                 print(f"[PostGenerator] Body length: {len(body.split())} words")
+                if total_cost > 0:
+                    research_cost = research_usage.get('cost', 0) if research_usage else 0
+                    generation_cost = generation_usage.get('cost', 0) if generation_usage else 0
+                    print(f"[PostGenerator] Total cost: ${total_cost:.4f} (Research: ${research_cost:.4f} | Generation: ${generation_cost:.4f})")
+                    print(f"[PostGenerator] Total tokens: {total_input_tokens + total_output_tokens} ({total_input_tokens} in / {total_output_tokens} out)")
                 print(f"\n{'='*80}\n")
 
                 return {
-                    'title': title,
+                    'titles': titles,  # List of 5 title variations
+                    'title': title,    # First title for backwards compatibility
                     'body': body,
                     'research': research,
-                    'image_analysis': image_analysis if image_analysis else None
+                    'source_urls': source_urls,  # List of source URLs from research
+                    'image_analysis': image_analysis if image_analysis else None,
+                    'usage': {
+                        'research': research_usage,
+                        'generation': generation_usage,
+                        'total_cost': total_cost,
+                        'total_input_tokens': total_input_tokens,
+                        'total_output_tokens': total_output_tokens,
+                        'total_tokens': total_input_tokens + total_output_tokens
+                    }
                 }
 
             except Exception as e:
@@ -179,7 +325,8 @@ class PostGenerator:
         tone: str = "professional",
         target_length: int = 300,
         analyze_media: bool = False,
-        custom_research: Optional[str] = None
+        custom_research: Optional[str] = None,
+        enhance_with_comments: bool = True
     ) -> Dict[str, str]:
         """
         Generate post directly from Reddit download result.
@@ -194,6 +341,7 @@ class PostGenerator:
             target_length: Target word count
             analyze_media: Whether to analyze the media file if it's an image
             custom_research: Optional pre-existing research to reuse (saves API calls)
+            enhance_with_comments: Analyze comments to enhance research query (default: True)
 
         Returns:
             Dict with title, body, research, and optional image_analysis
@@ -247,7 +395,8 @@ class PostGenerator:
                 tone=tone,
                 target_length=target_length,
                 image_path=image_path,
-                custom_research=custom_research  # Pass custom research if provided
+                custom_research=custom_research,  # Pass custom research if provided
+                enhance_with_comments=enhance_with_comments  # Pass comment enhancement flag
             )
 
             # Save research and post to the same folder as download
@@ -283,7 +432,18 @@ class PostGenerator:
                             f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
                             f.write("=" * 80 + "\n\n")
                             f.write(result['research'])
+
+                            # Append source URLs if available
+                            source_urls = result.get('source_urls', [])
+                            if source_urls:
+                                f.write("\n\n" + "=" * 80 + "\n")
+                                f.write("SOURCES\n")
+                                f.write("=" * 80 + "\n\n")
+                                for i, url in enumerate(source_urls, 1):
+                                    f.write(f"{i}. {url}\n")
                         print(f"[PostGenerator] Research saved to: {research_file}")
+                        if source_urls:
+                            print(f"[PostGenerator] Included {len(source_urls)} source URLs")
 
                     # Save generated post
                     post_file = os.path.join(save_path, f'{prefix_timestamp}_post.txt')
@@ -328,7 +488,17 @@ class PostGenerator:
         """
         try:
             print(f"[PostGenerator] Previewing research for: {topic}")
-            research = self.llm_provider.research_topic(topic)
+            research_result = self.llm_provider.research_topic(topic)
+            # Handle tuple return: (text, usage_dict, source_urls)
+            if isinstance(research_result, tuple):
+                if len(research_result) == 3:
+                    research, usage, source_urls = research_result
+                elif len(research_result) == 2:
+                    research, usage = research_result
+                else:
+                    research = research_result[0]
+            else:
+                research = research_result
             print(f"[PostGenerator] Research preview completed: {len(research)} characters")
             return research
 
@@ -336,6 +506,29 @@ class PostGenerator:
             error_msg = f"Research preview failed: {str(e)}"
             print(f"[PostGenerator] Error: {error_msg}")
             raise PostGeneratorError(error_msg) from e
+
+    def _remove_markdown_formatting(self, text: str) -> str:
+        """
+        Remove markdown bold formatting (** and __) from text.
+
+        Args:
+            text: Text with potential markdown formatting
+
+        Returns:
+            Clean text without markdown bold markers
+        """
+        import re
+
+        # Remove **bold** formatting
+        text = re.sub(r'\*\*([^*]+)\*\*', r'\1', text)
+
+        # Remove __bold__ formatting (alternative markdown syntax)
+        text = re.sub(r'__([^_]+)__', r'\1', text)
+
+        # Remove single * italic * if needed (optional)
+        # text = re.sub(r'\*([^*]+)\*', r'\1', text)
+
+        return text
 
     def validate_style_guide(self, style_guide: str) -> bool:
         """
